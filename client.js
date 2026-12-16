@@ -766,6 +766,16 @@
         }
       }, [state.root, state.expanded, state.levels, load])
 
+      // 挂载/切换工作区时把已展开的目录重新列一次。tabStateCache 会让
+      // 重新挂载的视图沿用旧的 ready listing，而跨卸载期间的变更不会再
+      // 有事件送达，只靠 watch 会让文件树一直停在旧内容上。
+      useEffect(() => {
+        if (!state.root) return
+        for (const path of state.expanded) load(path)
+        // `load` already reads the current session and state setters are stable.
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, [state.root, sessionId])
+
       // 自动刷新：为每个展开的目录挂一个 direct-entry watch。
       useEffect(() => {
         const remote = ctx.remote
@@ -794,7 +804,10 @@
               try {
                 for await (const item of stream) {
                   try { item.accept() } catch (error) { /* ignore */ }
-                  if (item && item.value && item.value.kind === 'change') load(path)
+                  // `ready` is sent once per (re)established generation; a
+                  // reconnect may have missed changes while the stream was down,
+                  // so re-list instead of only reacting to `change`.
+                  if (item && item.value && (item.value.kind === 'change' || item.value.kind === 'ready')) load(path)
                 }
               } catch (error) {
                 /* watch-unsupported / 连接结束：静默退化为手动刷新。 */
