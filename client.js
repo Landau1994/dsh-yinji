@@ -681,9 +681,28 @@
       const bodyRef = useRef(null)
       const generationsRef = useRef(new Map())
       const watchesRef = useRef(new Map())
+      /** 目录级 watch 事件的去抖定时器：一次出图会连续产生多个事件。 */
+      const loadTimersRef = useRef(new Map())
+      /** 读取失败后的重试定时器与连续失败次数。 */
+      const retryTimersRef = useRef(new Map())
+      const retryCountRef = useRef(new Map())
+      const loadRef = useRef(null)
 
       const update = useCallback((patch) => {
         updateState(setState, patch)
+      }, [])
+
+      /** 读取失败（例如传输层 Failed to fetch）后按退避重试，而不是停在失败态。 */
+      const scheduleRetry = useCallback((path) => {
+        const timers = retryTimersRef.current
+        if (timers.has(path)) return
+        const count = (retryCountRef.current.get(path) || 0) + 1
+        retryCountRef.current.set(path, count)
+        const delay = Math.min(10000, 1000 * Math.pow(2, Math.min(count - 1, 3)))
+        timers.set(path, setTimeout(() => {
+          timers.delete(path)
+          if (loadRef.current) loadRef.current(path)
+        }, delay))
       }, [])
 
       // 加载一个目录（目录级 listing，不做递归）。
@@ -707,6 +726,11 @@
         }
         Promise.resolve(pending).then((result) => {
           if (signal.aborted || generations.get(path) !== generation) return
+          if (result && result.ok) {
+            retryCountRef.current.delete(path)
+            const retryTimer = retryTimersRef.current.get(path)
+            if (retryTimer !== undefined) { clearTimeout(retryTimer); retryTimersRef.current.delete(path) }
+          }
           setState((prev) => {
             const levels = Object.assign({}, prev.levels)
             if (result && result.ok) {
@@ -715,20 +739,40 @@
                 entries: Array.isArray(result.value && result.value.entries) ? result.value.entries : [],
                 truncated: Boolean(result.value && result.value.truncated),
               }
+            } else if (prev.levels[path] && prev.levels[path].status === 'ready') {
+              // A failed refresh keeps the last good listing; the retry below
+              // brings it up to date without flashing an error over the tree.
             } else {
               levels[path] = { status: 'failed', failure: (result && result.error) || { code: 'gateway/internal', message: 'unknown' } }
             }
             return Object.assign({}, prev, { levels: levels })
           })
+          if (!result || !result.ok) scheduleRetry(path)
         }, (error) => {
           if (signal.aborted || generations.get(path) !== generation) return
           setState((prev) => {
             const levels = Object.assign({}, prev.levels)
-            levels[path] = { status: 'failed', failure: { code: 'gateway/internal', message: String((error && error.message) || error) } }
+            if (!(prev.levels[path] && prev.levels[path].status === 'ready')) {
+              levels[path] = { status: 'failed', failure: { code: 'gateway/internal', message: String((error && error.message) || error) } }
+            }
             return Object.assign({}, prev, { levels: levels })
           })
+          scheduleRetry(path)
         })
-      }, [sessionId, signal, setState])
+      }, [sessionId, signal, setState, scheduleRetry])
+
+      useEffect(() => { loadRef.current = load }, [load])
+
+      /** 目录 watch 触发的重新列目录先合并，再在静止后读一次。 */
+      const scheduleLoad = useCallback((path, delay = 250) => {
+        const timers = loadTimersRef.current
+        const existing = timers.get(path)
+        if (existing !== undefined) clearTimeout(existing)
+        timers.set(path, setTimeout(() => {
+          timers.delete(path)
+          load(path)
+        }, delay))
+      }, [load])
 
       // 会话 cwd 就绪 / 变化：重建这一 tab 的树。
       useEffect(() => {
@@ -753,6 +797,11 @@
           const watches = watchesRef.current
           watches.forEach((entry) => { try { entry.stop() } catch (error) { /* ignore */ } })
           watches.clear()
+          for (const timer of loadTimersRef.current.values()) clearTimeout(timer)
+          loadTimersRef.current.clear()
+          for (const timer of retryTimersRef.current.values()) clearTimeout(timer)
+          retryTimersRef.current.clear()
+          retryCountRef.current.clear()
         }
         signal.addEventListener('abort', onAbort)
         return () => { signal.removeEventListener('abort', onAbort) }
@@ -776,7 +825,9 @@
         // eslint-disable-next-line react-hooks/exhaustive-deps
       }, [state.root, sessionId])
 
-      // 自动刷新：为每个展开的目录挂一个 direct-entry watch。
+      // 自动刷新：为每个展开的目录挂一个 direct-entry watch。流结束（载体
+      // 断开、watch 不支持）时按退避重开；每次重新建立后在 `ready` 帧
+      // 补读一次，补齐断开期间错过的变化。
       useEffect(() => {
         const remote = ctx.remote
         if (!state.root || !remote || typeof remote.$stream !== 'function') return undefined
@@ -790,36 +841,65 @@
         })
         for (const path of state.expanded) {
           if (watches.has(path)) continue
-          try {
-            const stream = remote.$stream({
-              name: 'dsh-yinji directory ' + path,
-              open: (lifetime) => remote.workspaceFiles.changes(sessionId, path, lifetime),
-              ended: () => new Error('dsh-yinji directory watch ended'),
-            })
-            const entry = {
-              stop: () => { try { void stream.dispose() } catch (error) { /* ignore */ } },
-            }
-            watches.set(path, entry)
-            ;(async () => {
+          const entry = {
+            stopped: false,
+            current: null,
+            stop: () => {
+              entry.stopped = true
+              const active = entry.current
+              entry.current = null
+              try { if (active !== null) void active.dispose() } catch (error) { /* ignore */ }
+            },
+          }
+          watches.set(path, entry)
+          ;(async () => {
+            while (!entry.stopped && watches.get(path) === entry) {
+              let stream
+              try {
+                stream = remote.$stream({
+                  name: 'dsh-yinji directory ' + path,
+                  open: (lifetime) => remote.workspaceFiles.changes(sessionId, path, lifetime),
+                  ended: () => new Error('dsh-yinji directory watch ended'),
+                })
+              } catch (error) {
+                break
+              }
+              entry.current = stream
               try {
                 for await (const item of stream) {
                   try { item.accept() } catch (error) { /* ignore */ }
                   // `ready` is sent once per (re)established generation; a
                   // reconnect may have missed changes while the stream was down,
                   // so re-list instead of only reacting to `change`.
-                  if (item && item.value && (item.value.kind === 'change' || item.value.kind === 'ready')) load(path)
+                  if (item && item.value && (item.value.kind === 'change' || item.value.kind === 'ready')) scheduleLoad(path)
                 }
               } catch (error) {
-                /* watch-unsupported / 连接结束：静默退化为手动刷新。 */
+                /* watch-unsupported / 连接结束：下面重开或退化为手动刷新。 */
               }
-              if (watches.get(path) === entry) watches.delete(path)
-            })()
-          } catch (error) {
-            /* 不支持 watch 的载体：保持手动刷新。 */
-          }
+              if (entry.stopped || watches.get(path) !== entry) break
+              entry.current = null
+              scheduleLoad(path)
+              await new Promise((resolve) => { setTimeout(resolve, 2000) })
+            }
+            if (watches.get(path) === entry) watches.delete(path)
+          })()
         }
         return undefined
-      }, [state.root, state.expanded, sessionId, load])
+      }, [state.root, state.expanded, sessionId, scheduleLoad])
+
+      // 窗口重新获得焦点/可见时补读一次：休眠、断网期间的文件变化不会补发事件。
+      useEffect(() => {
+        const refresh = () => {
+          if (document.visibilityState === 'hidden') return
+          for (const path of state.expanded) scheduleLoad(path, 0)
+        }
+        window.addEventListener('focus', refresh)
+        document.addEventListener('visibilitychange', refresh)
+        return () => {
+          window.removeEventListener('focus', refresh)
+          document.removeEventListener('visibilitychange', refresh)
+        }
+      }, [state.expanded, scheduleLoad])
 
       // 弹层：点外关闭 / Esc 关闭。
       useEffect(() => {
