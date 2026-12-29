@@ -45,7 +45,7 @@ const plugin = registration.factory((specifier) => {
   throw new Error('smoke test 不应 require 任何模块：' + specifier)
 })
 assert.equal(plugin.name, 'dsh-yinji')
-assert.deepEqual([...plugin.inject], ['slots', 'remote', 'remote.workspaceFiles', 'sidebarRightTabs'])
+assert.deepEqual([...plugin.inject], ['slots', 'remote', 'remote:workspaceFiles', 'sidebarRightTabs'])
 const I = plugin.__internal
 
 /** VM 里 new 出来的数组原型属于另一个 realm，用 JSON 比较避免 deepStrictEqual 的原型检查。 */

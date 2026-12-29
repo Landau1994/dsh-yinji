@@ -720,7 +720,7 @@
         })
         let pending
         try {
-          pending = ctx.remote.workspaceFiles.list(sessionId, path, signal)
+          pending = ctx.remote.workspaceFiles.list(sessionId, { path }, signal)
         } catch (error) {
           pending = Promise.reject(error)
         }
@@ -858,7 +858,7 @@
               try {
                 stream = remote.$stream({
                   name: 'dsh-yinji directory ' + path,
-                  open: (lifetime) => remote.workspaceFiles.changes(sessionId, path, lifetime),
+                  open: (lifetime) => remote.workspaceFiles.changes(sessionId, { path }, lifetime),
                   ended: () => new Error('dsh-yinji directory watch ended'),
                 })
               } catch (error) {
@@ -943,8 +943,8 @@
         })
       }
 
-      const openFile = (relativePath) => {
-        try { tabActions.openResource(sessionFileAddress(sessionId, relativePath)) } catch (error) { /* ignore */ }
+      const openFile = (absolutePath) => {
+        try { tabActions.openResource(sessionFileAddress(sessionId, absolutePath)) } catch (error) { /* ignore */ }
       }
 
       const hideOne = (relativePath) => {
@@ -1075,7 +1075,7 @@
               return
             }
             if (isDirectory) toggleExpand(absolutePath)
-            else if (entry.type === 'file') openFile(relativePath)
+            else if (entry.type === 'file') openFile(absolutePath)
           },
         }, rowChildren)]
 
@@ -1732,7 +1732,7 @@
 
   const plugin = {
     name: PACKAGE,
-    inject: ['slots', 'remote', 'remote.workspaceFiles', 'sidebarRightTabs'],
+    inject: ['slots', 'remote', 'remote:workspaceFiles', 'sidebarRightTabs'],
     apply(ctx) {
       ensureStyles()
 
