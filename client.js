@@ -576,6 +576,28 @@
   }
 
   /**
+   * 重试也不会恢复的失败码：目录不存在、越界、不是目录、主机未授权，
+   * 以及远程执行主机不支持的目录监听。传输层失败、gateway/internal 等仍按退避重试。
+   */
+  const TERMINAL_WORKSPACE_FILE_CODES = new Set([
+    'workspace-file/not-found',
+    'workspace-file/outside-workspace',
+    'workspace-file/not-directory',
+    'workspace-file/host-not-authorized',
+    'workspace-file/watch-unsupported',
+  ])
+
+  function isTerminalWorkspaceFileFailure(failure) {
+    return Boolean(failure && typeof failure.code === 'string' && TERMINAL_WORKSPACE_FILE_CODES.has(failure.code))
+  }
+
+  /** 指数退避：1s、2s、4s、8s……封顶 maxMs。 */
+  function retryDelay(attempt, maxMs) {
+    const exponent = Math.max(0, Math.min(attempt - 1, 20))
+    return Math.min(maxMs, 1000 * Math.pow(2, exponent))
+  }
+
+  /**
    * 构造 body 组件。组件只依赖框架给的 props（sessionId / useSessions / useTabInfo）
    * 与闭包里的 ctx.remote；不注册 slot store，展开状态用模块级 cache 按 tab 保存。
    * @param {object} ctx - client Cordis context。
@@ -687,22 +709,38 @@
       const retryTimersRef = useRef(new Map())
       const retryCountRef = useRef(new Map())
       const loadRef = useRef(null)
+      /** 当前展开的目录集合：折叠后不再为它安排后台重试 / 监听。 */
+      const expandedRef = useRef(new Set())
 
       const update = useCallback((patch) => {
         updateState(setState, patch)
       }, [])
 
+      const clearRetry = useCallback((path) => {
+        const timer = retryTimersRef.current.get(path)
+        if (timer !== undefined) {
+          clearTimeout(timer)
+          retryTimersRef.current.delete(path)
+        }
+        retryCountRef.current.delete(path)
+      }, [])
+
       /** 读取失败（例如传输层 Failed to fetch）后按退避重试，而不是停在失败态。 */
       const scheduleRetry = useCallback((path) => {
+        if (!expandedRef.current.has(path)) return
         const timers = retryTimersRef.current
         if (timers.has(path)) return
         const count = (retryCountRef.current.get(path) || 0) + 1
         retryCountRef.current.set(path, count)
-        const delay = Math.min(10000, 1000 * Math.pow(2, Math.min(count - 1, 3)))
-        timers.set(path, setTimeout(() => {
+        const timer = setTimeout(() => {
           timers.delete(path)
+          if (!expandedRef.current.has(path)) {
+            retryCountRef.current.delete(path)
+            return
+          }
           if (loadRef.current) loadRef.current(path)
-        }, delay))
+        }, retryDelay(count, 10000))
+        timers.set(path, timer)
       }, [])
 
       // 加载一个目录（目录级 listing，不做递归）。
@@ -727,10 +765,11 @@
         Promise.resolve(pending).then((result) => {
           if (signal.aborted || generations.get(path) !== generation) return
           if (result && result.ok) {
-            retryCountRef.current.delete(path)
-            const retryTimer = retryTimersRef.current.get(path)
-            if (retryTimer !== undefined) { clearTimeout(retryTimer); retryTimersRef.current.delete(path) }
+            clearRetry(path)
           }
+          const failed = !(result && result.ok)
+          const failure = failed ? ((result && result.error) || { code: 'gateway/internal', message: 'unknown' }) : null
+          const terminal = failed && isTerminalWorkspaceFileFailure(failure)
           setState((prev) => {
             const levels = Object.assign({}, prev.levels)
             if (result && result.ok) {
@@ -743,23 +782,32 @@
               // A failed refresh keeps the last good listing; the retry below
               // brings it up to date without flashing an error over the tree.
             } else {
-              levels[path] = { status: 'failed', failure: (result && result.error) || { code: 'gateway/internal', message: 'unknown' } }
+              levels[path] = { status: 'failed', failure: failure }
             }
             return Object.assign({}, prev, { levels: levels })
           })
-          if (!result || !result.ok) scheduleRetry(path)
+          if (failed) {
+            if (terminal) clearRetry(path)
+            else scheduleRetry(path)
+          }
         }, (error) => {
           if (signal.aborted || generations.get(path) !== generation) return
+          const failure = {
+            code: (error && typeof error.code === 'string' && error.code) || 'gateway/internal',
+            message: String((error && error.message) || error),
+          }
+          const terminal = isTerminalWorkspaceFileFailure(failure)
           setState((prev) => {
             const levels = Object.assign({}, prev.levels)
             if (!(prev.levels[path] && prev.levels[path].status === 'ready')) {
-              levels[path] = { status: 'failed', failure: { code: 'gateway/internal', message: String((error && error.message) || error) } }
+              levels[path] = { status: 'failed', failure: failure }
             }
             return Object.assign({}, prev, { levels: levels })
           })
-          scheduleRetry(path)
+          if (terminal) clearRetry(path)
+          else scheduleRetry(path)
         })
-      }, [sessionId, signal, setState, scheduleRetry])
+      }, [sessionId, signal, setState, scheduleRetry, clearRetry])
 
       useEffect(() => { loadRef.current = load }, [load])
 
@@ -802,10 +850,23 @@
           for (const timer of retryTimersRef.current.values()) clearTimeout(timer)
           retryTimersRef.current.clear()
           retryCountRef.current.clear()
+          expandedRef.current.clear()
         }
         signal.addEventListener('abort', onAbort)
         return () => { signal.removeEventListener('abort', onAbort) }
       }, [signal, tab.id])
+
+      // 记录展开集合；目录折叠时立即取消它的失败重试并清空计数。
+      useEffect(() => {
+        const expanded = new Set(state.expanded)
+        expandedRef.current = expanded
+        for (const [path, timer] of retryTimersRef.current) {
+          if (expanded.has(path)) continue
+          clearTimeout(timer)
+          retryTimersRef.current.delete(path)
+          retryCountRef.current.delete(path)
+        }
+      }, [state.expanded])
 
       // 展开的目录若还没有 listing，就补一次。
       useEffect(() => {
@@ -825,9 +886,9 @@
         // eslint-disable-next-line react-hooks/exhaustive-deps
       }, [state.root, sessionId])
 
-      // 自动刷新：为每个展开的目录挂一个 direct-entry watch。流结束（载体
-      // 断开、watch 不支持）时按退避重开；每次重新建立后在 `ready` 帧
-      // 补读一次，补齐断开期间错过的变化。
+      // 自动刷新：为每个展开的目录挂一个 direct-entry watch。`$stream` 自己
+      // 处理载体掉线；Host 正常结束流时这里按退避重开，`ready` 帧后重置退避
+      // 并补读一次。终态错误（watch-unsupported / not-found 等）不再重开。
       useEffect(() => {
         const remote = ctx.remote
         if (!state.root || !remote || typeof remote.$stream !== 'function') return undefined
@@ -844,8 +905,12 @@
           const entry = {
             stopped: false,
             current: null,
+            cancelWait: null,
             stop: () => {
               entry.stopped = true
+              const cancelWait = entry.cancelWait
+              entry.cancelWait = null
+              if (cancelWait) cancelWait()
               const active = entry.current
               entry.current = null
               try { if (active !== null) void active.dispose() } catch (error) { /* ignore */ }
@@ -853,13 +918,18 @@
           }
           watches.set(path, entry)
           ;(async () => {
+            let attempt = 0
             while (!entry.stopped && watches.get(path) === entry) {
+              let endedNormally = false
               let stream
               try {
                 stream = remote.$stream({
                   name: 'dsh-yinji directory ' + path,
                   open: (lifetime) => remote.workspaceFiles.changes(sessionId, { path }, lifetime),
-                  ended: () => new Error('dsh-yinji directory watch ended'),
+                  ended: () => {
+                    endedNormally = true
+                    return new Error('dsh-yinji directory watch ended')
+                  },
                 })
               } catch (error) {
                 break
@@ -868,18 +938,38 @@
               try {
                 for await (const item of stream) {
                   try { item.accept() } catch (error) { /* ignore */ }
-                  // `ready` is sent once per (re)established generation; a
-                  // reconnect may have missed changes while the stream was down,
-                  // so re-list instead of only reacting to `change`.
-                  if (item && item.value && (item.value.kind === 'change' || item.value.kind === 'ready')) scheduleLoad(path)
+                  if (!item || !item.value) continue
+                  if (item.value.kind === 'ready') {
+                    attempt = 0
+                    scheduleLoad(path)
+                  } else if (item.value.kind === 'change') {
+                    scheduleLoad(path)
+                  }
                 }
               } catch (error) {
-                /* watch-unsupported / 连接结束：下面重开或退化为手动刷新。 */
+                /* 终态（watch-unsupported / not-found / outside-workspace 等）：不再重开。 */
               }
               if (entry.stopped || watches.get(path) !== entry) break
               entry.current = null
+              // 先补读一次，让树反映断开期间的变化或真实失败。
               scheduleLoad(path)
-              await new Promise((resolve) => { setTimeout(resolve, 2000) })
+              if (!endedNormally) {
+                // 终态错误重开也不会成功：移除监听，等重新挂载 / 展开变化时再建立。
+                watches.delete(path)
+                break
+              }
+              attempt += 1
+              await new Promise((resolve) => {
+                const timer = setTimeout(() => {
+                  entry.cancelWait = null
+                  resolve()
+                }, retryDelay(attempt, 30000))
+                entry.cancelWait = () => {
+                  clearTimeout(timer)
+                  entry.cancelWait = null
+                  resolve()
+                }
+              })
             }
             if (watches.get(path) === entry) watches.delete(path)
           })()
@@ -1715,6 +1805,8 @@
     normalizeSelection: normalizeSelection,
     mergeHidden: mergeHidden,
     removeHidden: removeHidden,
+    isTerminalWorkspaceFileFailure: isTerminalWorkspaceFileFailure,
+    retryDelay: retryDelay,
     sessionFileAddress: sessionFileAddress,
     orderEntries: orderEntries,
     basenameOf: basenameOf,

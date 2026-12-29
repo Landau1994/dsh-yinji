@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Landau1994/dsh-yinji/actions/workflows/ci.yml/badge.svg)](https://github.com/Landau1994/dsh-yinji/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
-![DSH](https://img.shields.io/badge/DSH-0.2.x-1f6feb)
+![DSH](https://img.shields.io/badge/DSH-0.4.x-1f6feb)
 
 **给 DSH 的两层「选择性隐藏」**：把不想看的工作区、目录、文件收起来。只影响界面，不影响模型。
 
@@ -52,11 +52,12 @@
 - **按工作区持久化**：隐藏名单按工作区根目录存 `localStorage`，切会话、切标签页、
   重开 DSH 都还在。
 - **状态保持 / 自动刷新**：右侧栏切换标签、折叠、切会话再回来，展开状态与滚动位置仍在；
-  展开目录沿用 `workspaceFiles.changes` 的目录 watch 自动刷新。
+  展开目录通过 `workspaceFiles.changes` 的目录 watch 自动刷新：事件去抖，Host 正常结束流时
+  退避重开，重连 / 重新挂载 / 窗口回到前台时补读；读取失败保留上次成功列表并按退避重试。
 
 ## 安装
 
-**前置**：DSH Desktop 0.2.x。插件是纯浏览器插件，没有构建步骤与运行时依赖；
+**前置**：DSH Desktop 0.4.x（`engines.dsh: ^0.4.0-rc.1`）。插件是纯浏览器插件，没有构建步骤与运行时依赖；
 安装脚本用 Windows PowerShell（其它平台按下方「手动安装」）。
 
 ```powershell
@@ -168,20 +169,21 @@ DSH 右侧栏的 tab type 注册表允许一个 `builtin` kind 与一个 `extens
 
 ## 兼容性
 
-- **目标运行时**：DSH 0.2.x（开发与验收基线 DSH Desktop `0.2.1-rc.3`）。左侧依赖 0.2.x
-  左侧栏的 DOM 锚点（`data-row-key` / `groupSection` / `rowActions` / `sectionHeader`），
-  右侧依赖 `sidebarRightTabs` 的 extension 语义与 keyed slot 分发；上游大版本改动这些契约
-  时需要同步适配。
-- **界面回归**：左侧 + 右侧在 DSH `0.2.1-rc.3` 上做过 CDP 自动化回归，106 项断言全部通过
-  （覆盖接管、单隐 / 多选 / 恢复、刷新与跨会话持久化、深色主题、1280×800 窄视口、
-  Console 无插件错误）。QA 驱动脚本依赖本机 DSH 环境，未随仓库发布。
-- **单元测试**：`npm test` = 16 例纯函数冒烟（路径规范化、名单合并 / 恢复、资源地址编码、
-  排序、左侧工作区名单、localStorage 兜底），零依赖，Node ≥ 20。
+- **目标运行时**：DSH 0.4.x（适配与验证基线 DSH Desktop `0.4.0-rc.1`；`package.json` 声明
+  `engines.dsh: ^0.4.0-rc.1`）。左侧依赖 0.4.x 左侧栏的 DOM 锚点（`data-row-key` /
+  `groupSection` / `rowActions` / `sectionHeader`），右侧依赖 `sidebarRightTabs` 的
+  extension 语义、keyed slot 分发，以及 `remote:workspaceFiles` 注入、
+  `workspaceFiles.list/changes(sessionId, { path }, signal)` 与绝对路径预览地址。
+- **界面回归**：0.2.x 时期在 DSH `0.2.1-rc.3` 上做过 106 项 CDP 自动化断言；0.4 适配按
+  `0.4.0-rc.1` 的接口契约核对并通过纯函数冒烟测试，尚未在 0.4 上重跑完整 UI 回归。QA 驱动脚本
+  依赖本机 DSH 环境，未随仓库发布。
+- **单元测试**：`npm test` = 18 例纯函数冒烟（路径规范化、名单合并 / 恢复、资源地址编码、
+  排序、左侧工作区名单、localStorage 兜底、终态失败分类、重试退避），零依赖，Node ≥ 20。
 
-### 维护者注意（0.2.1 实测坑）
+### 维护者注意
 
-1. **右侧 body 注册不要在 `children` 里声明 `sidebar.right.tab.files.actions`**：0.2.x 的内置
-   files body 已经声明了它；`ctx.slots.register` 遇到重复子槽声明会直接 throw。而 client plugin
+1. **右侧 body 注册不要在 `children` 里声明 `sidebar.right.tab.files.actions`**：内置 files body
+   （0.2.x–0.4.x）已经声明了它；`ctx.slots.register` 遇到重复子槽声明会直接 throw。而 client plugin
    的激活顺序由 Cordis service 依赖决定，扩展很可能先于内置 files 激活——此时先注册的一方会抛错，
    严重时会让内置 `@deepseek-ai/dsh-client-ui-sidebar-files` 激活失败、整个 web boot 报
    `Failed to load plugins`。本插件因此不声明 children、也不渲染该子槽。
@@ -192,7 +194,7 @@ DSH 右侧栏的 tab type 注册表允许一个 `builtin` kind 与一个 `extens
 ## 开发
 
 ```powershell
-# 纯函数冒烟（路径规范化、隐藏名单合并 / 恢复、资源地址编码、排序、左侧工作区名单）
+# 纯函数冒烟（路径规范化、隐藏名单合并 / 恢复、资源地址编码、排序、左侧工作区名单、重试边界）
 npm test        # 等价于 node test/smoke.mjs
 
 # 语法检查
@@ -227,8 +229,10 @@ dsh-yinji/
   `sectionHeader` 等锚点，需要适配（详见「排障」）。
 - **左侧隐藏需要鼠标**：隐藏按钮继承内置 rowActions 的 hover 显示方式，纯键盘暂不能触发隐藏
   （管理 / 恢复弹层可用键盘）。
-- **右侧 header 少一个控件**：0.2.x 的「在文件管理器中打开」（挂在
+- **右侧 header 少一个控件**：内置 files tab 的「在文件管理器中打开」（挂在
   `sidebar.right.tab.files.actions` 子槽）在接管后的文件 tab 不显示，原因见「维护者注意」。
+- **远程执行主机暂未覆盖**：0.2.1 的 0.4 适配只面向本机工作区；目录列表 / 监听未传 `hostId`，
+  也未使用 `workingDirectoryHost` 投影。使用远程执行主机的会话请等后续版本。
 - **右侧多标签不同步**：同一工作区若在两个右侧栏面板里同时打开「文件」标签页，在一处隐藏后，
   另一处要等刷新 / 重新打开才反映。
 
@@ -236,7 +240,7 @@ dsh-yinji/
 
 - **左侧工作区没有隐藏按钮**：按钮挂在行内 `rowActions` 里，只在鼠标悬停工作区行时出现
   （这是内置行操作区，未 hover 时 `display:none`，因此纯键盘暂时无法触发隐藏；已隐藏项的
-  管理弹层可以键盘操作）。若 hover 也没有，确认 DSH 版本仍是 0.2.x（DOM 锚点见上），
+  管理弹层可以键盘操作）。若 hover 也没有，确认 DSH 版本在 0.4.x（引擎要求 `^0.4.0-rc.1`），
   并看 Console 是否有 `[dsh-yinji]` 错误。
 - **单列表 / 搜索视图下看不到工作区行**：这两个视图本来就没有工作区行；切回「按工作区」或
   「按工作区树」即可看到隐藏效果，header 计数仍在。

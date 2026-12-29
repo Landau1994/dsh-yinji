@@ -124,6 +124,39 @@ test('removeHidden：只恢复指定项', () => {
   eq(I.removeHidden(['A'], 'a', true), [])
 })
 
+test('isTerminalWorkspaceFileFailure：只对不会自愈的失败停止重试', () => {
+  for (const code of [
+    'workspace-file/not-found',
+    'workspace-file/outside-workspace',
+    'workspace-file/not-directory',
+    'workspace-file/host-not-authorized',
+    'workspace-file/watch-unsupported',
+  ]) {
+    assert.equal(I.isTerminalWorkspaceFileFailure({ code }), true, code)
+  }
+  for (const failure of [
+    { code: 'gateway/internal' },
+    { code: 'gateway/bad-request' },
+    { code: 'workspace-file/host-unavailable' },
+    {},
+    null,
+    undefined,
+  ]) {
+    assert.equal(I.isTerminalWorkspaceFileFailure(failure), false, JSON.stringify(failure))
+  }
+})
+
+test('retryDelay：指数退避并封顶', () => {
+  assert.equal(I.retryDelay(1, 10000), 1000)
+  assert.equal(I.retryDelay(2, 10000), 2000)
+  assert.equal(I.retryDelay(3, 10000), 4000)
+  assert.equal(I.retryDelay(4, 10000), 8000)
+  assert.equal(I.retryDelay(5, 10000), 10000)
+  assert.equal(I.retryDelay(100, 10000), 10000)
+  assert.equal(I.retryDelay(1, 30000), 1000)
+  assert.equal(I.retryDelay(6, 30000), 30000)
+})
+
 test('rootKeyOf：工作区 key 稳定（Windows 小写）', () => {
   assert.equal(I.rootKeyOf('E:\\Project\\X\\'), 'e:/project/x')
   assert.equal(I.rootKeyOf('/home/me'), '/home/me')
